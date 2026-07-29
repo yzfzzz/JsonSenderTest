@@ -58,11 +58,17 @@ public:
     }
     bool send(const nlohmann::json& j) {
         if (sock_fd_ < 0) return false;
-        std::string data = j.dump();
-        ssize_t sent = ::send(sock_fd_, data.c_str(), data.size(), MSG_NOSIGNAL);
-        if (sent < 0) {
-            perror("send failed");
-            return false;
+        std::string data = j.dump() + "\n";
+        size_t total = 0;
+        // 保证发完，否则最后的 \n 漏发导致接收区堆积
+        while (total < data.size()) {
+            ssize_t sent = ::send(sock_fd_, data.c_str() + total,
+                                data.size() - total, MSG_NOSIGNAL);
+            if (sent <= 0) {
+                perror("send failed");
+                return false;
+            }
+            total += sent;
         }
         return true;
     }
