@@ -21,6 +21,15 @@ add_library(JsonSender INTERFACE)
 target_include_directories(JsonSender INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(JsonSender INTERFACE nlohmann_json linenoise)
 
+# JsonSenderTcp：TCP 发送端（含探活 + 断联自动重连），网络相关能力由本目标负责
+# 有 .cpp 实现故为实体库；内置看门狗线程，需要 Threads
+find_package(Threads REQUIRED)
+add_library(JsonSenderTcp STATIC TcpHandler.cpp)
+target_include_directories(JsonSenderTcp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(JsonSenderTcp PUBLIC nlohmann_json Threads::Threads)
+# 被宿主以 SHARED 库/可执行文件链接，需 PIC
+set_target_properties(JsonSenderTcp PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
 # ── 开发 / 测试用可执行文件（本仓库内部使用）────────────────────
 
 # 原 main.cpp 测试程序

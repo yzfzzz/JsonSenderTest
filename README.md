@@ -7,6 +7,7 @@
 | 文件 | 说明 |
 |---|---|
 | `JsonSender.hpp` | **核心头文件**，TCP 连接 + JSON 发送封装，其他工程直接 include 此文件即可 |
+| `TcpHandler.hpp` / `TcpHandler.cpp` | **TCP 发送端（带探活 + 断联自动重连）**，网络相关能力统一由它负责；header 只依赖 nlohmann/json，日志走可注入的 sink |
 | `ansi_color.hpp` | ANSI 终端颜色辅助头文件，供上层使用 |
 | `JsonSenderCli.cpp` | 可选：交互式 CLI 测试工具，支持 Tab 补全、历史记录、JSON 格式化打印 |
 | `JsonSenderUds.cpp` | 可选：UDS 代理进程，将本地 UDS 客户端的 JSON 数据透传到 TCP 服务器 |
@@ -37,6 +38,9 @@ add_subdirectory(third_party/JsonSender)
 
 # 链接到你的目标
 target_link_libraries(your_target PRIVATE JsonSender)
+
+# 需要「断联自动重连」的 TCP 发送端时，再链接 JsonSenderTcp
+target_link_libraries(your_target PRIVATE JsonSenderTcp)
 ```
 
 之后在代码中：
@@ -56,6 +60,56 @@ sender.send(R"({"cmd": "ping"})");
 
 // 获取底层 fd，自行用 epoll 监听服务器返回数据
 int fd = sender.get_fd();
+```
+
+---
+
+## 方式一·B：TcpHandler（探活 + 断联自动重连）
+
+`JsonSender` 是一次性连接：连不上就废了。若发送端需要长期在线（服务端会重启、
+链路会抖动），用 `TcpHandler`——它自带一条看门狗线程做周期探活，断开后自动重连，
+发送侧永远是非阻塞的。
+
+```cpp
+#include <TcpHandler.hpp>
+
+TcpHandler tcp("192.168.43.1", 5005, /*check_interval_s=*/5,
+               /*connect_timeout_s=*/3, /*auto_reconnect=*/true);
+tcp.start();                                        // 拉起看门狗线程
+
+tcp.sendJson(nlohmann::json{{"frame_id", 1}});       // 状态感知发送，非阻塞
+
+tcp.isConnected();                                   // 当前是否连上
+tcp.reconnectSuccessCount();                         // 重连成功次数
+tcp.reconnectFailCount();                            // 重连失败次数
+tcp.alertsDroppedCount();                            // 断联期间被丢弃的报文数
+
+tcp.stop();                                          // 停止看门狗并关闭连接（析构也会调）
+```
+
+行为约定：
+
+| 项 | 说明 |
+|---|---|
+| 连接建立 | 全部在后台看门狗线程里做，非阻塞 connect + poll 超时，**永远不会卡住调用线程** |
+| 断连检测 | `recv(MSG_PEEK\|MSG_DONTWAIT)` 判对端 FIN、`getsockopt(SO_ERROR)` 判 RST、发送失败（EPIPE/ECONNRESET）立即转 BROKEN |
+| 断联期间 | `sendJson` 直接返回 `false` 并计数，**不缓存重发**（过时报文重放可能误导下游） |
+| 状态机 | `CONNECTED → BROKEN → RECONNECTING → CONNECTED`，重连失败等下一轮，不会忙转 |
+| 线程安全 | `sendJson` 可从任意线程调用；一把 fd 锁保证 send/close 不打架 |
+
+### 日志接入
+
+库内**不依赖 spdlog/fmt**，默认把日志写到 `stderr`。宿主可以在 `start()` 之前
+注入自己的日志出口：
+
+```cpp
+TcpHandler::setLogSink([](TcpHandler::LogLevel level, const std::string & msg) {
+    switch (level) {
+        case TcpHandler::LogLevel::WARN:  my_warn(msg);  break;
+        case TcpHandler::LogLevel::ERROR: my_error(msg); break;
+        default:                          my_info(msg);  break;
+    }
+});
 ```
 
 ---
